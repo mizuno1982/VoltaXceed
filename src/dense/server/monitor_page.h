@@ -415,6 +415,9 @@ let apiKey = localStorage.getItem(KEY_STORAGE) || "";
 let prev = null;                 // { t: ms, values: Map }
 let lastCacheHit = null;         // ratios of the last completed request
 let lastMtp = null;
+// Sliding window of counter samples behind the speed cards (see derive()).
+const RATE_WINDOW_MS = 10000;
+const rateWin = [];               // { t, pTok, pSec, gTok, gSec }
 const hist = new Map();          // series id -> number[]
 let cardOrder = [];
 try { cardOrder = JSON.parse(localStorage.getItem(ORDER_KEY) || "[]"); } catch (e) { cardOrder = []; }
@@ -472,9 +475,6 @@ function derive(values) {
   const dt = prev ? (Date.now() - prev.t) / 1000 : 0;
   const window_ok = !!prev && dt > 0.2 && dt <= 10;
   const dPrompt = growth("llamacpp:prompt_tokens_total", values);
-  const dPromptSec = growth("llamacpp:prompt_seconds_total", values);
-  const dGen = growth("llamacpp:tokens_predicted_total", values);
-  const dGenSec = growth("llamacpp:tokens_predicted_seconds_total", values);
   const dReqs = growth("ninfer:requests_total", values);
   const dCache = growth("ninfer:prefix_cache_hit_tokens_total", values);
   const dDraft = growth("ninfer:draft_tokens_total", values);
@@ -483,10 +483,30 @@ function derive(values) {
   // still hold, but averaging them across the gap would paint a rate that never happened.
   d.decodeNow = null;
   d.prefillNow = null;
-  if (window_ok) {
-    d.decodeNow = dGenSec > 0 ? dGen / dGenSec : 0;
-    d.prefillNow = dPromptSec > 0 ? dPrompt / dPromptSec : 0;
-  } else if (prev && dt > 10) {
+  // The engine publishes the prefill counters once per prefill chunk (thousands of tokens,
+  // several seconds), so a one-poll delta is usually zero and the rate would flicker. Rate
+  // over the last RATE_WINDOW_MS instead: while a request runs the window always covers at
+  // least one chunk (continuous, non-zero), and once the counters stop moving the window
+  // empties and the rate falls back to zero on its own.
+  const tNow = Date.now();
+  rateWin.push({
+    t: tNow,
+    pTok: values.get("llamacpp:prompt_tokens_total"),
+    pSec: values.get("llamacpp:prompt_seconds_total"),
+    gTok: values.get("llamacpp:tokens_predicted_total"),
+    gSec: values.get("llamacpp:tokens_predicted_seconds_total"),
+  });
+  while (rateWin.length > 2 && tNow - rateWin[0].t > RATE_WINDOW_MS) rateWin.shift();
+  const base = rateWin.length ? rateWin[0] : null;
+  if (base && (tNow - base.t) > 200) {
+    const winTok = (cur, was) => (cur == null || was == null) ? null : Math.max(0, cur - was);
+    const winPrompt = winTok(values.get("llamacpp:prompt_tokens_total"), base.pTok);
+    const winPromptSec = winTok(values.get("llamacpp:prompt_seconds_total"), base.pSec);
+    const winGen = winTok(values.get("llamacpp:tokens_predicted_total"), base.gTok);
+    const winGenSec = winTok(values.get("llamacpp:tokens_predicted_seconds_total"), base.gSec);
+    d.decodeNow = winGenSec > 0 ? winGen / winGenSec : 0;
+    d.prefillNow = winPromptSec > 0 ? winPrompt / winPromptSec : 0;
+  } else if (!base) {
     d.decodeNow = 0;
     d.prefillNow = 0;
   }

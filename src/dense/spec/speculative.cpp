@@ -3113,6 +3113,11 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
 
     res.rounds += 1;
     res.total_accepted += accepted_nodes.size();
+    // Drafted candidates = tree nodes proposed beyond the root (same meaning as the batched
+    // worker loop's per-slot count); without this the fast single-slot path never filled
+    // SpecResult::drafted_tokens and the /monitor Draft/MTP card stayed hidden.
+    res.drafted_tokens +=
+        (tree.tokens.size() > 1) ? static_cast<uint64_t>(tree.tokens.size() - 1) : 0;
     if (spec_trace && dflash_ran_this_round && dflash2_sparse) {
       ++diag.rounds;
       diag.sum_p0 += df_prop.probs[0];

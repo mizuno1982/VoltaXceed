@@ -1,0 +1,22 @@
+# VoltaXceed-sm70 slim runtime image — local base only, no downloads.
+#
+# cuBLAS is REQUIRED at runtime (not an optional extra): the engine dlopen()s
+# libcublas.so.12 for the V100 HMMA.884 tensor-core prefill GEMM and for the DFlash2
+# drafter GEMMs. Without it the engine silently falls back to the in-tree scalar WMMA
+# path — measured 813 tok/s instead of 2038 tok/s on prefill (2.5x) and a much slower
+# draft/decode path. The cuBLAS shared objects are copied out of the locally present
+# nvidia/cuda runtime image, so nothing is downloaded.
+#
+# The vx binary links only libc/libstdc++/libm/libgcc_s (the CUDA runtime is statically
+# linked; libcuda.so.1 and libnvidia-ml.so.1 are injected by the NVIDIA container
+# toolkit), so no other CUDA libraries are needed in the image.
+FROM nvidia/cuda:12.9.1-runtime-ubuntu24.04 AS cudalibs
+
+FROM ubuntu:24.04
+COPY --from=cudalibs /usr/local/cuda-12.9/targets/x86_64-linux/lib/libcublas.so.12.9.1.4 /usr/local/cuda/lib64/libcublas.so.12
+COPY --from=cudalibs /usr/local/cuda-12.9/targets/x86_64-linux/lib/libcublasLt.so.12.9.1.4 /usr/local/cuda/lib64/libcublasLt.so.12
+COPY vx-install /opt/voltaxceed
+ENV PATH=/opt/voltaxceed/bin:$PATH \
+    VX_ASSETS_DIR=/opt/voltaxceed/share/voltaxceed/assets \
+    LD_LIBRARY_PATH=/usr/local/cuda/lib64
+ENTRYPOINT ["vx"]

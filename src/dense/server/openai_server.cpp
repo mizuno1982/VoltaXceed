@@ -7216,9 +7216,15 @@ bool OpenAIServer::handle_metrics(uintptr_t sock_handle, bool head_only, bool ke
   };
   const double pf_secs = estats.prefill_ms / 1000.0;
   const double gen_secs = estats.decode_ms / 1000.0;
-  mgauge("llamacpp:prompt_tokens_total", static_cast<double>(m.prompt_tokens_total));
+  // Token totals come from the engine's live RuntimeStats (the same source ninfer-volta feeds
+  // these series from): they advance per prefill chunk / per committed decode token, so the
+  // /monitor speed sparkline moves during a long request instead of jumping when it completes.
+  // prompt_tokens_total counts freshly evaluated tokens only -- the reused prefix never reaches
+  // the engine's prefill call -- matching llamacpp's "reused prefix excluded" meaning. The
+  // scheduler's completion-time counters stay on the axd_* lines above.
+  mgauge("llamacpp:prompt_tokens_total", static_cast<double>(estats.prefill_tokens));
   mgauge("llamacpp:prompt_seconds_total", pf_secs);
-  mgauge("llamacpp:tokens_predicted_total", static_cast<double>(m.generated_tokens_total));
+  mgauge("llamacpp:tokens_predicted_total", static_cast<double>(estats.decode_tokens));
   mgauge("llamacpp:tokens_predicted_seconds_total", gen_secs);
   mgauge("llamacpp:predicted_tokens_seconds",
          gen_secs > 0.0 ? static_cast<double>(estats.decode_tokens) / gen_secs : 0.0);
@@ -8133,6 +8139,19 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
           monitor_feed_.record_rejected({req_num, "openai"}, jr.error);
         } else {
           monitor_feed_.record_error({req_num, "openai"}, jr.error);
+          // A raw CUDA failure poisons the context: every later request would fail too (the
+          // TP-2 tree-mask bug showed exactly this -- one invalid-argument launch, then a wall
+          // of illegal-access 500s until the process died). Fail fast so the container's
+          // restart policy recovers in seconds instead of serving errors indefinitely.
+          if (jr.error.find("CUDA error") != std::string::npos) {
+            std::fprintf(stderr,
+                         "[FATAL] request #%lld hit a CUDA error -- the context may be poisoned "
+                         "and later requests would fail too: %s -- exiting so the restart "
+                         "policy relaunches the server\n",
+                         static_cast<long long>(req_num), jr.error.c_str());
+            std::fflush(stderr);
+            std::_Exit(1);
+          }
         }
         return send_json_error_impl(sock_handle,
                                     is_503 ? 503 : 500,

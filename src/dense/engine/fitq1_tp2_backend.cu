@@ -1336,7 +1336,6 @@ class Fitq1Tp2Backend final : public EngineBackend {
     struct ActiveSlotGuard { int& t; int prev; ~ActiveSlotGuard() { t = prev; } } sg{active_prefill_slot_, active_prefill_slot_};
     active_prefill_slot_ = slot_id;
 
-    const auto t0 = std::chrono::steady_clock::now();
     int32_t next_tok = 0;
     const size_t total = prompt_tokens.size();
     std::vector<MultimodalEmbedSpan> chunk_spans;
@@ -1384,6 +1383,7 @@ class Fitq1Tp2Backend final : public EngineBackend {
       }
 
       const int chunk_start_pos = cur_seq;
+      const auto chunk_t0 = std::chrono::steady_clock::now();
       forward_tp2(prompt_tokens.data() + off, chunk, cur_seq,
                   pos.data(),
                   sl_swa.empty() ? nullptr : sl_swa.data(),
@@ -1427,11 +1427,12 @@ class Fitq1Tp2Backend final : public EngineBackend {
         sync_both_streams();
       }
       off += chunk_sz;
+      // Per-chunk accumulation so /metrics advances during a long prefill.
+      stats_.prefill_tokens += static_cast<uint64_t>(chunk);
+      stats_.prefill_ms += std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - chunk_t0).count();
     }
     sync_both_streams();
-    const auto t1 = std::chrono::steady_clock::now();
-    stats_.prefill_tokens += total;
-    stats_.prefill_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
     return next_tok;
   }
 

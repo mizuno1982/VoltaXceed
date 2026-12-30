@@ -3170,6 +3170,11 @@ struct GgufTpState {
                             static_cast<size_t>(kMaxSpecWindow) * kern::gpu::kTopK20Chunks * kern::gpu::kTopK20 * sizeof(int32_t)));
       AXD_TP2_CK(cudaMalloc(&rs.d_top20_val, static_cast<size_t>(kMaxSpecWindow) * kern::gpu::kTopK20 * sizeof(float)));
       AXD_TP2_CK(cudaMalloc(&rs.d_top20_idx, static_cast<size_t>(kMaxSpecWindow) * kern::gpu::kTopK20 * sizeof(int32_t)));
+      // Allocate the spec-sampler scratch (d_row_max/d_row_Z/d_part_*/h_*_pin). Without this
+      // gpu_query_tree_probs dereferences nullptr buffers and fails with "invalid argument (1)"
+      // (first seen on a tree with M=1, q.count=0). fitq1_tp2_backend.cu does the same at its
+      // rank setup; this GGUF backend was missing the call.
+      AXD_TP2_CK(rs.gpu_sampler.init());
       AXD_TP2_CK(cudaMalloc(&rs.d_positions, mb * sizeof(int32_t)));
       AXD_TP2_CK(cudaMalloc(&rs.d_slots_glob, mb * sizeof(int32_t)));
       AXD_TP2_CK(cudaMalloc(&rs.d_tree_mask, static_cast<size_t>(kMaxSpecWindow) * sizeof(uint32_t)));
@@ -5978,7 +5983,6 @@ class GgufTpEngineBackend final : public EngineBackend {
                        bool /*keep_device_logits*/) override {
     st_->validate_slot_id(slot_id, "prefill_slot");
     if (prompt_tokens.empty()) vx::fail("GgufTpEngineBackend::prefill_slot: empty prompt");
-    const auto t0 = std::chrono::steady_clock::now();
     int& cur_seq = st_->slot_seq_len[static_cast<size_t>(slot_id)];
     int& cur_max_seq = st_->slot_max_seq_since_reset[static_cast<size_t>(slot_id)];
     const size_t total = prompt_tokens.size();
@@ -6033,6 +6037,7 @@ class GgufTpEngineBackend final : public EngineBackend {
       } else {
         st_->engram_step_active = false;
       }
+      const auto chunk_t0 = std::chrono::steady_clock::now();
       st_->forward_body(prompt_tokens.data() + off, chunk, cur_seq,
                         pos.data(), /*use_tree_swa_slots=*/false, nullptr, nullptr,
                         /*is_prefill_chunk=*/(chunk > 16),
@@ -6049,6 +6054,11 @@ class GgufTpEngineBackend final : public EngineBackend {
       st_->page_table_dirty = true;
       cur_seq += chunk;
       cur_max_seq = std::max(cur_max_seq, cur_seq);
+      // Accumulate per chunk (not once at the end) so /metrics and the /monitor speed
+      // sparkline advance during a long prefill instead of jumping when it finishes.
+      st_->stats.prefill_tokens += static_cast<uint64_t>(chunk);
+      st_->stats.prefill_ms += std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - chunk_t0).count();
       if (st_->has_engram_adapter) {
         auto& hist = st_->slot_tok_history[static_cast<size_t>(slot_id)];
         hist.insert(hist.end(), prompt_tokens.data() + off, prompt_tokens.data() + off + chunk);
@@ -6083,9 +6093,28 @@ class GgufTpEngineBackend final : public EngineBackend {
 
     int32_t next_tok = 0;
     st_->merge_sharded_argmax(1, &next_tok);
-    const auto t1 = std::chrono::steady_clock::now();
-    st_->stats.prefill_tokens += total;
-    st_->stats.prefill_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    // prefill_tokens / prefill_ms are accumulated per chunk above (live /metrics).
+    if (st_->pf_prof_enabled && st_->pf_prof_chunks > 0) {
+      static const char* kNames[17] = {
+          "Embed",         "AttnNorm+Rot",  "QKV+Gate_Lin",  "QKVPrep+KVWr",
+          "FlashAttn_SWA", "FlashAttn_Glob", "AttnGate+Rot", "Wo_Lin",
+          "Fused_AR_Attn", "PostNorm+Res",  "FFNNorm+Rot",   "GateUp_Lin",
+          "SwiGLU+Rot",    "Down_Lin",      "Fused_AR_FFN",  "LMHead_Lin",
+          "Argmax/Top20"};
+      double sum_ms = 0.0;
+      for (int i = 0; i < 17; ++i) sum_ms += st_->rk[0].pf_prof_ms[i];
+      const double wall_ms = st_->stats.prefill_ms;
+      std::printf("[PF-PROF-TP2] total=%zu chunks=%d max_batch=%d wall=%.1f ms (%.1f tok/s) sum=%.1f ms\n",
+                  static_cast<size_t>(st_->stats.prefill_tokens), st_->pf_prof_chunks,
+                  st_->max_batch, wall_ms,
+                  wall_ms > 0.0 ? static_cast<double>(st_->stats.prefill_tokens) * 1000.0 / wall_ms : 0.0,
+                  sum_ms);
+      for (int i = 0; i < 17; ++i) {
+        std::printf("  %-16s %8.2f ms (%5.1f%%)\n", kNames[i], st_->rk[0].pf_prof_ms[i],
+                    sum_ms > 0.0 ? (100.0 * st_->rk[0].pf_prof_ms[i] / sum_ms) : 0.0);
+      }
+      std::fflush(stdout);
+    }
     return next_tok;
   }
 
@@ -6538,7 +6567,7 @@ class GgufTpEngineBackend final : public EngineBackend {
     st_->exec->run_all([&](int r) {
       auto& rs = st_->rk[r];
       if (rs.head_local_rows <= 0) return;
-      AXD_TP2_CK(kern::gpu::gpu_query_tree_probs(
+      const cudaError_t q_err = kern::gpu::gpu_query_tree_probs(
           rs.compute_stream, rs.gpu_sampler,
           rs.d_logits + static_cast<size_t>(row_offset) * static_cast<size_t>(rs.head_local_rows),
           M, rs.head_local_rows, eff_mult, eff_cap, temperature, use_min_p ? min_p : 0.0f,
@@ -6547,7 +6576,19 @@ class GgufTpEngineBackend final : public EngineBackend {
           sh_Z[static_cast<size_t>(r)].data(),
           sh_edge[static_cast<size_t>(r)].data(),
           has_masks ? masks_r[static_cast<size_t>(r)].data() : nullptr,
-          has_masks ? mw_r[static_cast<size_t>(r)] : 0));
+          has_masks ? mw_r[static_cast<size_t>(r)] : 0);
+      if (q_err != cudaSuccess) {
+        // Dump the query parameters so a recurring failure can be diagnosed from the log alone.
+        std::fprintf(stderr,
+                     "[TP2-DIAG] gpu_query_tree_probs: rank=%d M=%d n_vocab=%d off=%d "
+                     "q.count=%d masks=%d mask_words=%d temp=%.3g err=%s(%d)\n",
+                     r, M, rs.head_local_rows, row_offset, dq[static_cast<size_t>(r)].count,
+                     has_masks ? 1 : 0, has_masks ? mw_r[static_cast<size_t>(r)] : 0, temperature,
+                     cudaGetErrorString(q_err), static_cast<int>(q_err));
+        std::fflush(stderr);
+        vx::fail("TP2 CUDA error at {}:{}: {} ({})", __FILE__, __LINE__,
+                 cudaGetErrorString(q_err), static_cast<int>(q_err));
+      }
     });
 
     if (use_min_p) {

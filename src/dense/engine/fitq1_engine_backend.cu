@@ -2635,7 +2635,6 @@ class Fitq1EngineBackend final : public EngineBackend {
     } slot_guard{active_prefill_slot_, active_prefill_slot_};
     active_prefill_slot_ = slot_id;
 
-    const auto t0 = std::chrono::steady_clock::now();
     int32_t next_tok = 0;
     const size_t total = prompt_tokens.size();
     const int micro_tile = (cfg_.prefill_superchunk_micro > 0)
@@ -2701,6 +2700,7 @@ class Fitq1EngineBackend final : public EngineBackend {
       }
 
       const int chunk_start_pos = cur_seq;
+      const auto chunk_t0 = std::chrono::steady_clock::now();
       const int32_t* d_bt_swa = (use_paged_kv_ && has_swa_layers_)
                                     ? (d_block_tables_swa_ + static_cast<size_t>(slot_id) * bt_stride_)
                                     : nullptr;
@@ -2752,11 +2752,12 @@ class Fitq1EngineBackend final : public EngineBackend {
         }
       }
       off += chunk_sz;
+      // Per-chunk accumulation so /metrics advances during a long prefill.
+      stats_.prefill_tokens += static_cast<uint64_t>(chunk);
+      stats_.prefill_ms += std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - chunk_t0).count();
     }
     AXD_F1_CK(cudaStreamSynchronize(compute_stream_));
-    const auto t1 = std::chrono::steady_clock::now();
-    stats_.prefill_tokens += total;
-    stats_.prefill_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
     return next_tok;
   }
 
