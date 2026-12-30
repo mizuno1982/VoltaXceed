@@ -10,6 +10,8 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 
@@ -17,7 +19,9 @@
 #include "core/json.h"
 #include "platform/platform.h"
 #include "server/protocol_adapters.h"
-#include "server/webui_html.h"
+#include "server/monitor_page.h"
+#include "server/monitor_feed.h"
+#include "server/nvml_metrics.h"
 
 #if defined(AXD_HAVE_CUDA)
 #if defined(_WIN32)
@@ -4193,7 +4197,8 @@ void write_usage_and_telemetry(vx::JsonWriter& jw,
   jw.end_object();
 }
 
-// Built-in bilingual KO/EN playground HTML is served via `webui_playground_html()` in `server/webui_html.h`.
+// The built-in monitor page (metrics dashboard + recent-requests table + log) is served at /,
+// /ui, /monitor via `kMonitorPageHtml` in `server/monitor_page.h`; the old playground WebUI is gone.
 
 uint64_t fnv1a_hash_bytes(const void* data, size_t nbytes, uint64_t seed = 14695981039346656037ull) {
   uint64_t h = seed;
@@ -4954,7 +4959,7 @@ void OpenAIServer::serve_forever() {
                   loading_.load() ? "loading model..." : (cfg_.router_mode ? "router mode" : "standby"));
     }
   }
-  std::printf("[SERVER]   * WebUI Playground : http://%s:%u/  (and /ui)\n",
+  std::printf("[SERVER]   * Monitor          : http://%s:%u/  (and /monitor, /monitor/requests, /monitor/log)\n",
               cfg_.host.c_str(), static_cast<unsigned>(cfg_.port));
   std::printf("[SERVER]   * OpenAI APIs      : /v1/models, /v1/chat/completions, /v1/completions, /v1/responses, /v1/embeddings\n");
   std::printf("[SERVER]   * Anthropic APIs   : /v1/messages, /v1/messages/count_tokens\n");
@@ -5167,6 +5172,15 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
       const bool bearer_ok = verify_bearer_auth(req.header("authorization"), cfg_.api_key);
       const bool xkey_ok = constant_time_equal(trim_sv(req.header("x-api-key")), cfg_.api_key);
       if (!bearer_ok && !xkey_ok) {
+        // The monitor counts rejections: a request that never reached the model.
+        requests_rejected_total_.fetch_add(1, std::memory_order_relaxed);
+        {
+          const std::string rj_protocol =
+              req.path.starts_with("/v1/messages") ? "anthropic"
+              : (req.path.starts_with("/api/") ? "ollama" : "openai");
+          monitor_feed_.record_rejected({req_seq_.fetch_add(1) + 1, rj_protocol},
+                                        "invalid or missing API key");
+        }
         const bool is_anthropic_path =
             (req.path == "/v1/messages" || req.path == "/messages" ||
              req.path == "/v1/messages/count_tokens" || req.path.starts_with("/v1/messages/"));
@@ -5189,16 +5203,33 @@ void OpenAIServer::handle_client(uintptr_t sock_handle) {
 
     bool ok_continue = false;
     if ((req.method == "GET" || req.method == "HEAD") &&
-        (req.path == "/" || req.path == "/index.html" || req.path == "/ui")) {
-      const bool wants_html = (req.path == "/ui" || req.path == "/index.html" ||
-                               ascii_lower(req.header("accept")).find("text/html") != std::string::npos);
-      if (wants_html) {
-        ok_continue = send_http_response_impl(sock_handle, 200, "OK", "text/html; charset=utf-8",
-                                              webui_playground_html(), req.method == "HEAD", keep_alive);
-      } else {
-        ok_continue = send_http_response_impl(sock_handle, 200, "OK", "text/plain; charset=utf-8",
-                                              "Ollama is running", req.method == "HEAD", keep_alive);
+        (req.path == "/" || req.path == "/index.html" || req.path == "/ui" || req.path == "/monitor")) {
+      // The built-in monitor replaces the old playground UI: one static document with inline
+      // CSS/JS that reads this server's /metrics and the two feed endpoints below.
+      ok_continue = send_http_response_impl(sock_handle, 200, "OK", "text/html; charset=utf-8",
+                                            kMonitorPageHtml, req.method == "HEAD", keep_alive);
+    } else if ((req.method == "GET" || req.method == "HEAD") &&
+               req.path.starts_with("/monitor/requests")) {
+      int limit = 20;
+      const size_t qpos = req.path.find('?');
+      if (qpos != std::string::npos) {
+        const std::string qs = req.path.substr(qpos + 1);
+        const size_t lp = qs.find("limit=");
+        if (lp != std::string::npos) limit = std::atoi(qs.c_str() + lp + 6);
       }
+      ok_continue = send_http_response_impl(sock_handle, 200, "OK", "application/json; charset=utf-8",
+                                            monitor_feed_.requests_json(limit), req.method == "HEAD", keep_alive);
+    } else if ((req.method == "GET" || req.method == "HEAD") &&
+               req.path.starts_with("/monitor/log")) {
+      int limit = 200;
+      const size_t qpos = req.path.find('?');
+      if (qpos != std::string::npos) {
+        const std::string qs = req.path.substr(qpos + 1);
+        const size_t lp = qs.find("limit=");
+        if (lp != std::string::npos) limit = std::atoi(qs.c_str() + lp + 6);
+      }
+      ok_continue = send_http_response_impl(sock_handle, 200, "OK", "application/json; charset=utf-8",
+                                            monitor_feed_.log_json(limit), req.method == "HEAD", keep_alive);
     } else if ((req.method == "GET" || req.method == "HEAD") && (req.path == "/health" || req.path == "/v1/health")) {
       if (loading_.load()) {
         std::string pend;
@@ -7065,6 +7096,62 @@ bool OpenAIServer::handle_slots(uintptr_t sock_handle, bool head_only, bool keep
   return send_http_response_impl(sock_handle, 200, "OK", "application/json; charset=utf-8", jw.str(), head_only, keep_alive);
 }
 
+namespace {
+// Host memory from /proc/meminfo: total and used (used = total - available). Linux only;
+// the monitor's host-RAM card hides itself when this returns false.
+bool read_host_memory(std::uint64_t& total_out, std::uint64_t& used_out) {
+  std::ifstream f("/proc/meminfo");
+  if (!f) return false;
+  std::string line;
+  bool have_total = false, have_avail = false;
+  std::uint64_t total_kb = 0, avail_kb = 0;
+  while (std::getline(f, line)) {
+    if (line.rfind("MemTotal:", 0) == 0) {
+      total_kb = std::strtoull(line.c_str() + 9, nullptr, 10);
+      have_total = true;
+    } else if (line.rfind("MemAvailable:", 0) == 0) {
+      avail_kb = std::strtoull(line.c_str() + 13, nullptr, 10);
+      have_avail = true;
+    }
+    if (have_total && have_avail) break;
+  }
+  if (!have_total || !have_avail) return false;
+  total_out = total_kb * 1024;
+  used_out = (total_kb >= avail_kb ? total_kb - avail_kb : 0) * 1024;
+  return true;
+}
+
+// Whole-machine CPU utilization % since the previous call (delta of /proc/stat jiffies).
+// Returns a negative value when no baseline exists yet (first call) or /proc is unreadable;
+// callers skip the metric line then, so the page shows "–" instead of a bogus number.
+// The baseline state is mutex-guarded: /metrics can be polled concurrently.
+double cpu_utilization_percent() {
+  static std::mutex mu;
+  static std::uint64_t prev_idle = 0, prev_total = 0;
+  static bool have_prev = false;
+  std::lock_guard<std::mutex> lk(mu);
+  std::ifstream f("/proc/stat");
+  if (!f) return -1.0;
+  std::string line;
+  if (!std::getline(f, line) || line.rfind("cpu ", 0) != 0) return -1.0;
+  std::istringstream ss(line.substr(4));
+  std::uint64_t user = 0, nice = 0, system = 0, idle = 0, iowait = 0, irq = 0, softirq = 0, steal = 0;
+  ss >> user >> nice >> system >> idle >> iowait >> irq >> softirq >> steal;
+  const std::uint64_t idle_all = idle + iowait;
+  const std::uint64_t total = user + nice + system + idle_all + irq + softirq + steal;
+  double out = -1.0;
+  if (have_prev && total > prev_total) {
+    const std::uint64_t d_total = total - prev_total;
+    const std::uint64_t d_idle = idle_all >= prev_idle ? idle_all - prev_idle : 0;
+    if (d_total > 0) out = 100.0 * (1.0 - static_cast<double>(d_idle) / static_cast<double>(d_total));
+  }
+  prev_idle = idle_all;
+  prev_total = total;
+  have_prev = true;
+  return out;
+}
+} // namespace
+
 bool OpenAIServer::handle_metrics(uintptr_t sock_handle, bool head_only, bool keep_alive) {
   std::shared_lock<std::shared_mutex> rlk(runtime_mu_);
   if (!active_rt_) {
@@ -7113,7 +7200,79 @@ bool OpenAIServer::handle_metrics(uintptr_t sock_handle, bool head_only, bool ke
     gauge("axd_paged_kv_blocks_cached", "Idle Radix-cached Paged KV blocks", m.paged_kv.blocks_cached);
     gauge("axd_paged_kv_prefix_hit_ratio", "Radix Prefix Cache block hit ratio", m.paged_kv.hit_rate());
   }
-  return send_http_response_impl(sock_handle, 200, "OK", "text/plain; version=0.0.4; charset=utf-8", out, head_only, keep_alive);
+
+  // ---- Monitor aliases ----
+  // The built-in /monitor page (ported from ninfer-v100xN) reads the llamacpp:/ninfer: metric
+  // namespaces. These lines re-expose this engine's own counters under those names so the page
+  // works unmodified; plain "name value" lines are enough (the page's parser skips # comments
+  // and never requires HELP/TYPE).
+  auto mgauge = [&out](const std::string& name, double val) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.6g", val);
+    out += name;
+    out += ' ';
+    out += buf;
+    out += '\n';
+  };
+  const double pf_secs = estats.prefill_ms / 1000.0;
+  const double gen_secs = estats.decode_ms / 1000.0;
+  mgauge("llamacpp:prompt_tokens_total", static_cast<double>(m.prompt_tokens_total));
+  mgauge("llamacpp:prompt_seconds_total", pf_secs);
+  mgauge("llamacpp:tokens_predicted_total", static_cast<double>(m.generated_tokens_total));
+  mgauge("llamacpp:tokens_predicted_seconds_total", gen_secs);
+  mgauge("llamacpp:predicted_tokens_seconds",
+         gen_secs > 0.0 ? static_cast<double>(estats.decode_tokens) / gen_secs : 0.0);
+  mgauge("llamacpp:prompt_tokens_seconds",
+         pf_secs > 0.0 ? static_cast<double>(estats.prefill_tokens) / pf_secs : 0.0);
+  if (m.uses_paged_kv && m.paged_kv.blocks_total > 0) {
+    mgauge("llamacpp:kv_cache_usage_ratio",
+           static_cast<double>(m.paged_kv.blocks_active) / static_cast<double>(m.paged_kv.blocks_total));
+    mgauge("llamacpp:kv_cache_tokens",
+           static_cast<double>(m.paged_kv.blocks_active) *
+               static_cast<double>(axd::engine::kKvPageSize));
+  }
+  mgauge("llamacpp:requests_processing", static_cast<double>(m.active_slots));
+  mgauge("llamacpp:requests_deferred", static_cast<double>(m.queued_requests));
+  mgauge("llamacpp:n_busy_slots_per_decode", m.avg_batch_size());
+  mgauge("ninfer:requests_total", static_cast<double>(m.requests_total));
+  mgauge("ninfer:requests_admitted", static_cast<double>(m.requests_total));
+  mgauge("ninfer:requests_failed_total", static_cast<double>(m.requests_failed));
+  mgauge("ninfer:requests_rejected_total",
+         static_cast<double>(requests_rejected_total_.load(std::memory_order_relaxed)));
+  mgauge("ninfer:prefix_cache_hit_tokens_total", static_cast<double>(m.cached_prefix_tokens_total));
+  mgauge("ninfer:draft_tokens_total", static_cast<double>(m.spec_drafted_total));
+  mgauge("ninfer:draft_accepted_tokens_total", static_cast<double>(m.spec_accepted_total));
+  mgauge("ninfer:uptime_seconds",
+         std::chrono::duration<double>(std::chrono::steady_clock::now() - server_start_).count());
+  // Per-GPU cards via the runtime NVML bridge (dlopen; a host without the driver library
+  // simply yields no lines and the page hides the GPU cards).
+  for (const auto& g : nvml_sample_all()) {
+    const std::string lab = "{device=\"" + std::to_string(g.device) + "\"}";
+    mgauge("ninfer:gpu_utilization_percent" + lab, g.utilization_percent);
+    mgauge("ninfer:gpu_memory_utilization_percent" + lab, g.memory_utilization_percent);
+    mgauge("ninfer:gpu_memory_total_bytes" + lab, static_cast<double>(g.memory_total_bytes));
+    mgauge("ninfer:gpu_memory_used_bytes" + lab, static_cast<double>(g.memory_used_bytes));
+    mgauge("ninfer:gpu_temperature_celsius" + lab, g.temperature_celsius);
+    mgauge("ninfer:gpu_power_watts" + lab, g.power_watts);
+    mgauge("ninfer:gpu_power_limit_watts" + lab, g.power_limit_watts);
+    mgauge("ninfer:gpu_sm_clock_mhz" + lab, g.sm_clock_mhz);
+    mgauge("ninfer:gpu_memory_clock_mhz" + lab, g.memory_clock_mhz);
+  }
+  // Host memory + CPU (Linux /proc).
+  {
+    std::uint64_t mem_total = 0, mem_used = 0;
+    if (read_host_memory(mem_total, mem_used)) {
+      mgauge("ninfer:host_memory_total_bytes", static_cast<double>(mem_total));
+      mgauge("ninfer:host_memory_used_bytes", static_cast<double>(mem_used));
+    }
+    const double cpu = cpu_utilization_percent();
+    if (cpu >= 0.0) mgauge("ninfer:cpu_utilization_percent", cpu);
+  }
+
+  // The page shows "server <ver>" from this response header.
+  std::string extra_headers;
+  extra_headers += "x-voltaxceed-version: " CX_VERSION_STR " build " VX_FORK_STAMP "\r\n";
+  return send_http_response_impl(sock_handle, 200, "OK", "text/plain; version=0.0.4; charset=utf-8", out, head_only, keep_alive, extra_headers);
 }
 
 bool OpenAIServer::handle_embeddings(uintptr_t sock_handle, const std::string& body_str, bool keep_alive) {
@@ -7967,6 +8126,14 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
       if (!sse_headers_sent) {
         const auto& jr = results[static_cast<size_t>(ci)];
         const bool is_503 = (jr.http_status == 503 || is_capacity_503_error(jr.error));
+        // The monitor's Recent-requests table and log: a capacity 503 never reached the model
+        // (rejected), anything else is an engine failure (error).
+        if (is_503) {
+          requests_rejected_total_.fetch_add(1, std::memory_order_relaxed);
+          monitor_feed_.record_rejected({req_num, "openai"}, jr.error);
+        } else {
+          monitor_feed_.record_error({req_num, "openai"}, jr.error);
+        }
         return send_json_error_impl(sock_handle,
                                     is_503 ? 503 : 500,
                                     is_503 ? "Service Unavailable" : "Internal Server Error",
@@ -8082,6 +8249,7 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
         (fmt_opts.tool_choice == ToolChoiceMode::Named)
             ? ("Model finished without invoking required tool '" + fmt_opts.forced_tool_name + "'")
             : "Model finished without invoking any required tool";
+    monitor_feed_.record_error({req_num, "openai"}, err_msg);
     if (!stream || !sse_headers_sent) {
       return send_json_error_impl(sock_handle, 502, "Bad Gateway", err_msg, keep_alive);
     }
@@ -8128,6 +8296,22 @@ bool OpenAIServer::handle_chat_completions(uintptr_t sock_handle, const std::str
               grammar ? " | grammar" : "",
               !choices[0]->acc_tool_calls.empty() ? " | tool_calls" : "",
               spec_diag.c_str());
+
+  // Feed the monitor's Recent-requests table and log from the same numbers the [REQ] line
+  // prints, so the two views never disagree. TTFT is not tracked per request here; the feed
+  // renders that cell as an em dash rather than estimating one.
+  {
+    MonitorRequestOutcome fout;
+    fout.finish_reason = finish_reasons.empty() ? "stop" : std::string(finish_reasons[0]);
+    fout.prompt_tokens = prompt_len;
+    fout.completion_tokens = total_completion_tokens;
+    fout.cache_hit_tokens = res0.reused_prefix_tokens;
+    fout.decode_seconds = res0.gen_ms / 1000.0;
+    fout.prefill_seconds = res0.prefill_ms / 1000.0;
+    fout.drafted_tokens = res0.drafted_tokens;
+    fout.accepted_tokens = res0.total_accepted;
+    monitor_feed_.record_done({req_num, "openai"}, fout);
+  }
 
   if (stream) {
     if (client_disconnected.load()) return false;

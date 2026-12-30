@@ -27,7 +27,6 @@
 #include "gguf/gguf_writer.h"
 #include "kern/vtq_splitk_policy.h"
 #include "plan/dense_planner.h"
-#include "server/webui_html.h"
 
 namespace {
 
@@ -1837,17 +1836,8 @@ void test_wave3_convergence_invariants() {
     for (const auto& p : written) std::filesystem::remove(p, ec);
   }
 
-  // 8) Clean WebUI EN/KO/ZH-CN i18n check (ZERO multi-tab IDB/Dekker CRDT bloat!)
-  {
-    const std::string& html = axd::server::webui_playground_html();
-    CHECK(html.find("CUDAXceed WebUI") != std::string::npos, "WebUI brand present");
-    CHECK(html.find("zh: {") != std::string::npos, "WebUI ZH-CN dictionary present");
-    CHECK(html.find("ko: {") != std::string::npos, "WebUI KO dictionary present");
-    CHECK(html.find("en: {") != std::string::npos, "WebUI EN dictionary present");
-    CHECK(html.find("detectDefaultLang") != std::string::npos, "WebUI 3-way language detection");
-    CHECK(html.find("indexedDB") == std::string::npos && html.find("dekker") == std::string::npos,
-          "WebUI has ZERO IDB/Dekker CRDT bloat");
-  }
+  // 8) (The built-in playground WebUI was replaced by the /monitor page; its i18n checks went
+  //     with it.)
 }
 
 }  // namespace

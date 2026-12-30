@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "model/dense_model.h"
+#include "server/monitor_feed.h"
 #include "spec/json_grammar.h"
 #include "tokenizer/tokenizer.h"
 
@@ -736,6 +737,13 @@ class OpenAIServer {
 
   std::unique_ptr<ResponseStateStore> response_store_;
   std::atomic<uint64_t> req_seq_{0};
+
+  // Built-in monitor: the in-memory feed behind /monitor/requests and /monitor/log, the
+  // rejected-request counter the monitor's /metrics reports, and the process start instant
+  // behind ninfer:uptime_seconds.
+  MonitorFeed monitor_feed_;
+  std::atomic<uint64_t> requests_rejected_total_{0};
+  std::chrono::steady_clock::time_point server_start_ = std::chrono::steady_clock::now();
 
   std::atomic<bool> stop_requested_{false};
   std::atomic<uintptr_t> listen_sock_{~static_cast<uintptr_t>(0)};

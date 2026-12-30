@@ -50,6 +50,7 @@ struct SpecResult {
   std::vector<int32_t> tokens;
   uint64_t rounds = 0;
   uint64_t total_accepted = 0;  // sum of tau across rounds (tau >= 1 every round)
+  uint64_t drafted_tokens = 0;  // draft candidate tokens proposed across rounds (root excluded)
   uint64_t relaxed_accepts = 0; // non-argmax relaxed token acceptances (0 in strict lossless / T>0 / grammar)
   uint64_t suffix_bypasses = 0; // rounds where Pre-DFlash2 CPU Suffix Bypass skipped DFlash-2
   double prefill_ms = 0.0;

@@ -60,9 +60,39 @@ endif()
 if(NOT VX_GIT_SHA)
   set(VX_GIT_SHA "unknown")
 endif()
+# Fork release record (ninfer-v100xN scheme): the VERSION file at the repo root carries
+#   version=vX.Y.Z / changes=N / last_change=<time>,
+# and the build stamp the product shows is "<last_change date>-<changes>" (e.g. 2026-12-30-1).
+# scripts/bump-version.sh bumps the counter and timestamp after every fork change; reconfigure
+# picks the new stamp up. An explicit -DVX_FORK_STAMP=... overrides the recorded value.
+set(VX_FORK_STAMP "unknown")
+set(VX_FORK_VERSION_RAW "")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
+  file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" _VX_VERSION_LINES REGEX "^(version|changes|last_change)=")
+  foreach(_VX_VLINE IN LISTS _VX_VERSION_LINES)
+    if(_VX_VLINE MATCHES "^version=(v[0-9][0-9.]*.*)$")
+      set(VX_FORK_VERSION_RAW "${CMAKE_MATCH_1}")
+    elseif(_VX_VLINE MATCHES "^changes=([0-9]+)$")
+      set(VX_FORK_CHANGES "${CMAKE_MATCH_1}")
+    elseif(_VX_VLINE MATCHES "^last_change=([0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9])")
+      set(VX_FORK_DATE "${CMAKE_MATCH_1}")
+    endif()
+  endforeach()
+  if(DEFINED VX_FORK_DATE AND DEFINED VX_FORK_CHANGES)
+    set(VX_FORK_STAMP "${VX_FORK_DATE}-${VX_FORK_CHANGES}")
+  endif()
+endif()
+if(DEFINED VX_FORK_STAMP_OVERRIDE AND NOT "${VX_FORK_STAMP_OVERRIDE}" STREQUAL "")
+  set(VX_FORK_STAMP "${VX_FORK_STAMP_OVERRIDE}")
+endif()
+# The fork version feeds CX_EFFECTIVE_VERSION (the VX_VERSION_STR the banner and /props report);
+# an explicit -DCX_FORK_VERSION=... still wins.
+if(NOT DEFINED CX_FORK_VERSION AND NOT "${VX_FORK_VERSION_RAW}" STREQUAL "")
+  string(REGEX REPLACE "^v" "" CX_FORK_VERSION "${VX_FORK_VERSION_RAW}")
+endif()
 set_source_files_properties(
   src/platform/platform_common.cpp
-  PROPERTIES COMPILE_DEFINITIONS "VX_BUILD_ID=\"${VX_GIT_SHA}-${VX_KV_MODE}\""
+  PROPERTIES COMPILE_DEFINITIONS "VX_BUILD_ID=\"${VX_FORK_STAMP}\""
 )
 if(NOT DEFINED CX_BRAND_NAME OR "${CX_BRAND_NAME}" STREQUAL "")
   if(CX_ARCH_PACK STREQUAL "volta")
@@ -123,7 +153,7 @@ set_source_files_properties(
   src/spec/vx_spec_main.cpp
   src/spec/vx_spec_gpu.cpp
   PROPERTIES COMPILE_DEFINITIONS
-    "VX_VERSION_STR=\"${CX_EFFECTIVE_VERSION}\";CX_VERSION_STR=\"${CX_EFFECTIVE_VERSION}\";VX_GIT_SHA=\"${VX_GIT_SHA}\";CX_BRAND_NAME=\"${CX_BRAND_NAME}\";CX_BRAND_SLUG=\"${CX_BRAND_SLUG}\";CX_DENSE_CLI_NAME=\"${_CX_DENSE_CLI_NAME}\""
+    "VX_VERSION_STR=\"${CX_EFFECTIVE_VERSION}\";CX_VERSION_STR=\"${CX_EFFECTIVE_VERSION}\";VX_GIT_SHA=\"${VX_GIT_SHA}\";CX_BRAND_NAME=\"${CX_BRAND_NAME}\";CX_BRAND_SLUG=\"${CX_BRAND_SLUG}\";CX_DENSE_CLI_NAME=\"${_CX_DENSE_CLI_NAME}\";VX_FORK_STAMP=\"${VX_FORK_STAMP}\""
 )
 
 set(CMAKE_CXX_STANDARD 20)

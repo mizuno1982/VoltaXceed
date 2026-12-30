@@ -854,6 +854,7 @@ void ContinuousBatchScheduler::run_single_slot_fast(PendingJob& job) {
       metrics_.batch_slot_steps_total += out.spec.rounds;
       metrics_.spec_rounds_total += out.spec.rounds;
       metrics_.spec_accepted_total += out.spec.total_accepted;
+      metrics_.spec_drafted_total += out.spec.drafted_tokens;
     }
   } catch (const vx::KvInvalidatedError& e) {
     handle_kv_invalidated(e.what());
@@ -2273,6 +2274,7 @@ bool ContinuousBatchScheduler::step_batched_decode() {
 
     // 6. Emit tokens, update prefix cache, and retire finished slots!
     uint64_t step_accepted_total = 0;
+    uint64_t step_drafted_total = 0;
     for (int i = 0; i < eff_C; ++i) {
       auto& s = slots_[static_cast<size_t>(dec_sids[static_cast<size_t>(i)])];
       const auto& w = windows[static_cast<size_t>(i)];
@@ -2295,6 +2297,10 @@ bool ContinuousBatchScheduler::step_batched_decode() {
 
       s.res.spec.rounds += 1;
       s.res.spec.total_accepted += static_cast<uint64_t>(em.accepted_count);
+      // Draft candidates this round: every tree node after the root was a real proposal.
+      const uint64_t slot_drafted = (w.tokens.size() > 1) ? (w.tokens.size() - 1) : 0;
+      s.res.spec.drafted_tokens += slot_drafted;
+      step_drafted_total += slot_drafted;
       s.res.spec.draft_ms += (eff_C > 0) ? (draft_ms / static_cast<double>(eff_C)) : 0.0;
       step_accepted_total += static_cast<uint64_t>(em.accepted_count);
       if (run_dflash && slot_df_idx[static_cast<size_t>(i)] >= 0) {
@@ -2356,6 +2362,7 @@ bool ContinuousBatchScheduler::step_batched_decode() {
       metrics_.batch_slot_steps_total += static_cast<uint64_t>(eff_C);
       metrics_.spec_rounds_total += static_cast<uint64_t>(eff_C);
       metrics_.spec_accepted_total += step_accepted_total;
+      metrics_.spec_drafted_total += step_drafted_total;
     }
     return true;
   } catch (const vx::KvInvalidatedError& e) {

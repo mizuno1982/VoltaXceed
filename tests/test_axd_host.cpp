@@ -118,7 +118,6 @@ void softmax_sample_probs_single_slot(const float* logits, int V, float temp,
                                       std::vector<float>& probs);
 }  // namespace axd::spec
 #endif
-#include "server/webui_html.h"
 #include "spec/adaptive_relax.h"
 #include "spec/dflash_act_state.h"
 #include "spec/dflash_policy.h"
@@ -2887,18 +2886,8 @@ void test_v040_usability_suite() {
     const std::string tags = axd::server::format_ollama_tags({}, "gemma4", 1024, "Q4_K_M", "gemma4");
     AXD_EXPECT(tags.find("\"models\"") != std::string::npos && tags.find("gemma4") != std::string::npos,
                "format_ollama_tags lists active model");
-
-    // Zero-CDN Bilingual KO/EN WebUI branding + R2/R12 non-destructive edit & storage-full warning
-    const std::string& html = axd::server::webui_playground_html();
-    AXD_EXPECT(html.find("CUDAXceed WebUI") != std::string::npos && html.find("I18N") != std::string::npos &&
-                   html.find("https://cdn") == std::string::npos && html.find("http://cdn") == std::string::npos,
-               "Dense WebUI is branded CUDAXceed WebUI, bilingual KO/EN, and zero-CDN");
-    AXD_EXPECT(html.find("editingState") != std::string::npos && html.find("editBanner") != std::string::npos &&
-                   html.find("clearEditMode") != std::string::npos && html.find("showEditMode") != std::string::npos &&
-                   html.find("deletingEdited") != std::string::npos &&
-                   html.find("Browser storage is full") != std::string::npos &&
-                   html.find("chats.slice(0, 40)") == std::string::npos,
-               "Dense WebUI includes R2/R12 non-destructive editingState + #editBanner + storage-full warning");
+    // (The built-in playground WebUI was replaced by the /monitor page; its branding and
+    //  R2/R12 editing checks went with it.)
   }
 
   // 5) Codex R1-R12 Hardening Regressions (Part A):
@@ -3982,40 +3971,8 @@ void test_v040_usability_suite() {
                      "R3 P0-3: secondary cleanup exception isolated, handle completed, and worker reclaimed without std::terminate()");
         }
 
-        // P1-10 + R3 P0-1/P0-2/P1-5 + BX P1-2/P0-5: Dense WebUI includes Web Lock serialization, tombstones, safe max_tokens, non-destructive Regen
-        const std::string& html = axd::server::webui_playground_html();
-        AXD_EXPECT(html.find("loadedModels") != std::string::npos &&
-                       html.find("needsLoad") != std::string::npos &&
-                       html.find("cx_chat_migrated_v2") != std::string::npos &&
-                       html.find("withStorageLock") != std::string::npos &&
-                       html.find("navigator.locks") != std::string::npos &&
-                       html.find("deletedMsgIds") != std::string::npos &&
-                       html.find("parentUserMsgId") != std::string::npos &&
-                       html.find("sameChatContent") != std::string::npos &&
-                       html.find("Number.isFinite(d.default_max_tokens) && d.default_max_tokens > 0") != std::string::npos &&
-                       html.find("parsedMaxTok >= 1") != std::string::npos &&
-                       html.find("replaceMsgId") != std::string::npos &&
-                       html.find("sawDone && sawFinishReason") != std::string::npos &&
-                       html.find("hasFinalOutput") != std::string::npos &&
-                       html.find("buildEffectiveChat") != std::string::npos &&
-                       html.find("sendingPending") != std::string::npos &&
-                       html.find("activeSendToken") != std::string::npos &&
-                       html.find("baseDiskRev") != std::string::npos &&
-                       html.find("chatDrafts") != std::string::npos &&
-                       html.find("storageWarnBanner") != std::string::npos &&
-                       html.find("recoveredDraftBanner") != std::string::npos &&
-                       html.find("recoveredDrafts") != std::string::npos &&
-                       html.find("_saveFailed") != std::string::npos &&
-                       html.find("draftEpoch") != std::string::npos &&
-                       html.find("showEditConflictBanner") != std::string::npos &&
-                       html.find("edit_conflict") != std::string::npos &&
-                       html.find("pinnedChatId") != std::string::npos &&
-                       html.find("cm.text.length > ex.text.length") == std::string::npos &&
-                       html.find("chosenModel !== \"default\"") == std::string::npos &&
-                       html.find("zh: {") != std::string::npos &&
-                       html.find("detectDefaultLang") != std::string::npos &&
-                       html.find("indexedDB") == std::string::npos,
-                   "R3/R4/R5 + BX + Wave3 WebUI: Dense WebUI includes EN/KO/ZH-CN i18n, Web Lock serialization, tombstones, final-output Regen guard, _dirty merge, send guard, draftEpoch, foreign-edit block, quota fallback, and zero IDB CRDT bloat");
+        // (P1-10 + R3 P0-1/P0-2/P1-5 + BX P1-2/P0-5: the built-in playground WebUI these checks
+        //  covered was replaced by the /monitor page.)
       }
 
       fs::remove_all(p0dir, ec);

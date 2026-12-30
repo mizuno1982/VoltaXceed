@@ -43,11 +43,14 @@ inline std::string cuda_version_tag() {
 }
 
 inline void print_version_banner(const char* build_id_str, const char* arch_packs_csv) {
+  // Fork scheme (ninfer-v100xN): "<brand> <version> build <date>-<changes>". build_id() carries
+  // the stamp from the VERSION release record (see CMakeLists.txt / scripts/bump-version.sh);
+  // the git sha remains the fallback for trees built without one.
   const char* bid = (build_id_str && *build_id_str) ? build_id_str : VX_GIT_SHA;
   const char* packs = (arch_packs_csv && *arch_packs_csv) ? arch_packs_csv : "none";
   const std::string cuda_tag = cuda_version_tag();
   const char* sms = (cuda_tag == "OFF") ? "none" : VX_COMPILED_CUDA_ARCHS;
-  std::printf("%s %s (git:%s, build:%s)\n", CX_BRAND_NAME, VX_VERSION_STR, VX_GIT_SHA, bid);
+  std::printf("%s %s build %s\n", CX_BRAND_NAME, VX_VERSION_STR, bid);
   std::printf("CUDA: %s | Arch packs: %s | Compiled SMs: %s\n", cuda_tag.c_str(), packs, sms);
 }
 

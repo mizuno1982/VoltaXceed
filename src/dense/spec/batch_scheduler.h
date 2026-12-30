@@ -172,6 +172,7 @@ struct SchedulerMetrics {
   uint64_t batch_slot_steps_total = 0;
   uint64_t spec_rounds_total = 0;
   uint64_t spec_accepted_total = 0;
+  uint64_t spec_drafted_total = 0;  // draft candidates proposed (root excluded); monitor accept-rate
   uint64_t embeddings_total = 0;
   double avg_batch_size() const {
     return decode_steps_total > 0 ? (static_cast<double>(batch_slot_steps_total) / decode_steps_total) : 0.0;

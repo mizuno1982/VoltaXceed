@@ -2474,7 +2474,7 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
           ? ("[" + hc.host + "]")
           : hc.host;
   std::printf("listening on http://%s:%d/v1 (%s)\n", display_host.c_str(), http.port(), hc.api_key.empty() ? "no API key, localhost only" : "API key required");
-  std::printf("webui     http://%s:%d/ui\n", display_host.c_str(), http.port());
+  std::printf("monitor   http://%s:%d/  (and /monitor)\n", display_host.c_str(), http.port());
   if (!http_catalog.empty()) {
     std::printf("router    %zu discovered model(s) ready for /v1/models/load & /v1/models/unload\n", http_catalog.size());
   }

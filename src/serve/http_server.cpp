@@ -23,7 +23,7 @@
 #include "serve/ollama.h"
 #include "serve/openai.h"
 #include "serve/sha256.h"
-#include "serve/webui_html.h"
+#include "dense/server/monitor_page.h"
 
 namespace vx::serve {
 
@@ -707,12 +707,12 @@ struct HttpServer::Impl {
       }
       // Allow browser WebUI shell (GET /ui, GET /index.html, or GET / with Accept: text/html)
       // and Ollama version probe (GET /api/version, matching Dense parity) before authentication.
-      const bool is_webui_shell = (req.method == "GET" || req.method == "HEAD") &&
+      const bool is_monitor_shell = (req.method == "GET" || req.method == "HEAD") &&
                                   (req.path == "/ui" || req.path == "/index.html" ||
                                    (req.path == "/" && accepts_html(req)));
       const bool is_version_probe = (req.method == "GET" || req.method == "HEAD") &&
                                     (req.path == "/api/version" || req.path == "/version");
-      if (!c.api_key.empty() && !is_webui_shell && !is_version_probe) {
+      if (!c.api_key.empty() && !is_monitor_shell && !is_version_probe) {
         const std::string h = req.get_header_value("Authorization");
         const std::string xk = req.get_header_value("x-api-key");
         const std::string want = "Bearer " + c.api_key;
@@ -941,7 +941,7 @@ struct HttpServer::Impl {
     svr.Get("/", [](const httplib::Request& req, httplib::Response& res) {
       if (accepts_html(req)) {
         res.status = 200;
-        res.set_content(webui_playground_html(), "text/html; charset=utf-8");
+        res.set_content(std::string(axd::server::kMonitorPageHtml), "text/html; charset=utf-8");
       } else {
         res.status = 200;
         res.set_content("Ollama is running", "text/plain");
@@ -949,11 +949,15 @@ struct HttpServer::Impl {
     });
     svr.Get("/ui", [](const httplib::Request&, httplib::Response& res) {
       res.status = 200;
-      res.set_content(webui_playground_html(), "text/html; charset=utf-8");
+      res.set_content(std::string(axd::server::kMonitorPageHtml), "text/html; charset=utf-8");
     });
     svr.Get("/index.html", [](const httplib::Request&, httplib::Response& res) {
       res.status = 200;
-      res.set_content(webui_playground_html(), "text/html; charset=utf-8");
+      res.set_content(std::string(axd::server::kMonitorPageHtml), "text/html; charset=utf-8");
+    });
+    svr.Get("/monitor", [](const httplib::Request&, httplib::Response& res) {
+      res.status = 200;
+      res.set_content(std::string(axd::server::kMonitorPageHtml), "text/html; charset=utf-8");
     });
     svr.Post("/v1/chat/completions", post_gen(true));
     svr.Post("/v1/completions", post_gen(false));

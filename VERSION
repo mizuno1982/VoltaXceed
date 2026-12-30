@@ -1,0 +1,7 @@
+# VoltaXceed-sm70 release record -- bump via scripts/bump-version.sh after every change.
+# The build stamp shown by the product is "<last_change date>-<changes>", e.g. 2026-12-30-1.
+# Scheme follows the ninfer-v100xN fork: version = semantic release, changes = fork change
+# counter, last_change = timestamp of the last change.
+version=v1.1.1
+changes=1
+last_change=2026-12-30T16:55:00+08:00

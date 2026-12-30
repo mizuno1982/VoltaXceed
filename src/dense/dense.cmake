@@ -22,6 +22,8 @@ add_library(vxdense_host STATIC
   src/dense/spec/prose.cpp
   src/dense/server/openai_server.cpp
   src/dense/server/protocol_adapters.cpp
+  src/dense/server/monitor_feed.cpp
+  src/dense/server/nvml_metrics.cpp
   src/dense/ref/dense_ref.cpp
   src/dense/vision/vision_image.cpp
   src/dense/cli/bundle_hub.cpp
